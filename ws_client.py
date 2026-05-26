@@ -3,6 +3,7 @@ import threading
 from typing import Callable, Optional
 
 from websocket import WebSocketApp
+from utilities import validate_handshake_payload, validate_json_payload
 
 
 class WebSocketManager:
@@ -18,6 +19,7 @@ class WebSocketManager:
         self.ws_app = None
         self.ws_thread = None
         self.connected = False
+        self.handshake_sent = False
 
     def connect(self, ws_url: str) -> None:
         if self.connected:
@@ -29,6 +31,7 @@ class WebSocketManager:
             return
 
         self.logger.log(f"Connecting to WebSocket: {ws_url}")
+        self.handshake_sent = False
 
         def run_ws() -> None:
             self.ws_app = WebSocketApp(
@@ -54,12 +57,17 @@ class WebSocketManager:
         self.logger.log("Disconnecting WebSocket...")
         try:
             self.ws_app.close()
+            self.handshake_sent = False
         except Exception as exc:
             self.logger.log(f"Disconnect error: {exc}")
 
     def send_json(self, payload: dict) -> None:
         if not self.connected or self.ws_app is None:
             self.logger.log("Cannot send via WebSocket: not connected.")
+            return
+
+        if not validate_json_payload(payload):
+            self.logger.log("JSON payload validation failed: not JSON serializable.")
             return
 
         try:
@@ -74,15 +82,54 @@ class WebSocketManager:
         if self.on_status_change:
             self.on_status_change(value)
 
+    def _send_handshake(self) -> None:
+        """Send handshake message after successful connection."""
+        if self.handshake_sent:
+            return
+        
+        handshake_payload = {
+            "action": "handshake",
+            "clientId": "tkinter-client-001",
+            "version": "1.0.0",
+            "capabilities": ["websocket", "http", "json"],
+        }
+        
+        if not validate_handshake_payload(handshake_payload):
+            self.logger.log("Handshake payload validation failed.")
+            return
+        
+        if not validate_json_payload(handshake_payload):
+            self.logger.log("Handshake payload is not JSON serializable.")
+            return
+        
+        try:
+            raw_payload = json.dumps(handshake_payload)
+            self.ws_app.send(raw_payload)
+            self.handshake_sent = True
+            self.logger.log(f"Sent handshake message: {raw_payload}")
+        except Exception as exc:
+            self.logger.log(f"Handshake send error: {exc}")
+
     def _on_open(self, _ws) -> None:
         self._set_connected(True)
         self.logger.log("WebSocket connected.")
+        self._send_handshake()
 
     def _on_message(self, _ws, message: str) -> None:
+        self._handle_handshake_response(message)
         if self.on_message:
             self.on_message(message)
         else:
             self.logger.log(f"WebSocket received: {message}")
+
+    def _handle_handshake_response(self, message: str) -> None:
+        """Parse and log handshake response from server."""
+        try:
+            data = json.loads(message)
+            if isinstance(data, dict) and data.get("action") == "handshake_response":
+                self.logger.log(f"Handshake response received: {message}")
+        except json.JSONDecodeError:
+            pass
 
     def _on_error(self, _ws, error) -> None:
         self.logger.log(f"WebSocket error: {error}")
